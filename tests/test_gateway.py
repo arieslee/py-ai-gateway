@@ -858,3 +858,110 @@ def test_streaming_endpoint_all_providers_fail_before_first_chunk(monkeypatch):
     assert [t["provider"] for t in meta["fallback_trace"]] == ["openai", "deepseek", "qwen"]
     assert all(t["status"] == "failed" for t in meta["fallback_trace"])
 
+
+# ===== KeyStore 持久化测试 =====
+def test_sqlite_key_store_seeds_builtin_keys():
+    """测试：内置 default_tenants 作为种子灌入，demo-key/global-key 立即可查。"""
+    from core.keystore import SqliteKeyStore
+
+    store = SqliteKeyStore(
+        path=":memory:",
+        seed={
+            "demo-key": {"tenant_id": "tenant-a", "region": "cn"},
+            "global-key": {"tenant_id": "tenant-b", "region": "us"},
+        },
+    )
+
+    ctx = store.get("demo-key")
+    assert ctx is not None
+    assert ctx.tenant_id == "tenant-a"
+    assert ctx.region == "cn"
+
+    ctx = store.get("global-key")
+    assert ctx is not None
+    assert ctx.region == "us"
+
+    # 未登记的 key 返回 None
+    assert store.get("not-exist") is None
+    assert store.exists("not-exist") is False
+
+
+def test_sqlite_key_store_put_generates_and_persists_key():
+    """测试：put 不传 api_key 时自动生成 gw_ 前缀密钥并落库，立即可查。"""
+    from core.keystore import SqliteKeyStore
+
+    store = SqliteKeyStore(path=":memory:")
+    key = store.put(tenant_id="tenant-c", region="us")
+
+    assert key.startswith("gw_")
+    assert store.exists(key) is True
+    ctx = store.get(key)
+    assert ctx.tenant_id == "tenant-c"
+    assert ctx.region == "us"
+
+
+def test_sqlite_key_store_put_with_explicit_key_idempotent():
+    """测试：传入已存在的 api_key 时不重复插入，原样返回。"""
+    from core.keystore import SqliteKeyStore
+
+    store = SqliteKeyStore(path=":memory:")
+    k1 = store.put(tenant_id="t", region="cn", api_key="custom-key")
+    k2 = store.put(tenant_id="t", region="cn", api_key="custom-key")
+
+    assert k1 == k2 == "custom-key"
+    assert store.exists("custom-key")
+
+
+def test_sqlite_key_store_persists_across_calls_on_same_connection():
+    """测试：同一 store 实例（单一连接）内多次 get 能读到先前 put 的数据。"""
+    from core.keystore import SqliteKeyStore
+
+    store = SqliteKeyStore(path=":memory:", seed={"demo-key": {"tenant_id": "a", "region": "cn"}})
+    new_key = store.put(tenant_id="b", region="us")
+
+    # 种子与新签发的 key 都在
+    assert store.get("demo-key").tenant_id == "a"
+    assert store.get(new_key).tenant_id == "b"
+
+
+def test_gateway_service_issues_key_persisted_to_store():
+    """测试：GatewayService.issue_api_key 写入 key_store，authenticate 能查到。"""
+    from core.keystore import SqliteKeyStore
+
+    store = SqliteKeyStore(
+        path=":memory:",
+        seed={"demo-key": {"tenant_id": "tenant-a", "region": "cn"}},
+    )
+    service = GatewayService(AppConfig.from_env(), key_store=store)
+
+    new_key = service.issue_api_key(tenant_id="tenant-d", region="us")
+    ctx = service.authenticate(new_key)
+    assert ctx.tenant_id == "tenant-d"
+    assert ctx.region == "us"
+
+    # 内置种子 key 仍可鉴权
+    assert service.authenticate("demo-key").tenant_id == "tenant-a"
+
+    # 未知 key 抛 ValueError
+    with pytest.raises(ValueError):
+        service.authenticate("unknown")
+
+
+def test_shutdown_closes_key_store_without_error(monkeypatch):
+    """测试：FastAPI 关闭时调用 key_store.close() 不报错。"""
+    import gateway_app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv("GATEWAY_ADMIN_KEY", raising=False)
+    config = AppConfig.from_env()
+    gateway_app.config = config
+    gateway_app.service = GatewayService(config)
+
+    # with 语句触发 lifespan 的 shutdown 阶段，执行 _close_key_store
+    with TestClient(gateway_app.app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+
+    # 关闭后再调用 close 应安全（幂等，不抛异常）
+    gateway_app.service.key_store.close()
+

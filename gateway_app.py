@@ -40,6 +40,11 @@ config = AppConfig.from_env()
 service = GatewayService(config)
 
 
+@app.on_event("shutdown")
+async def _close_key_store() -> None:
+    service.key_store.close()
+
+
 class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[dict[str, str]] = Field(..., min_length=1)
@@ -54,7 +59,7 @@ class CreateApiKeyRequest(BaseModel):
 
 async def require_tenant_context(x_api_key: str = Header(..., alias="X-API-Key")) -> TenantContext:
     try:
-        context = service.authenticate(x_api_key, config.default_tenants)
+        context = service.authenticate(x_api_key)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 

@@ -92,6 +92,16 @@ config.providers["openai"].base_url = "https://api.openai.com/v1"
 | rate_limit_refill_rate | 2 | 令牌桶限流器的填充速率 (tokens/sec) |
 | default_timeout_seconds | 10.0 | 默认请求超时时间（秒） |
 | default_retry_count | 2 | 默认重试次数 |
+| GATEWAY_DB_PATH | data/gateway.db | X-API-Key 持久化存储路径，设为 `:memory:` 则用内存库 |
+| GATEWAY_ADMIN_KEY | （空） | 签发密钥接口的管理密钥；未设置时允许匿名签发 |
+
+### 4. API 密钥持久化
+
+X-API-Key 持久化在 SQLite 中（默认 `data/gateway.db`），进程重启后仍保留。内置的 `demo-key` / `global-key` 作为种子数据在启动时写入，已存在的不覆盖。通过 `/v1/api-keys` 签发的密钥会落库并立即可用于鉴权。
+
+存储层采用可替换的 `KeyStore` 抽象（见 `core/keystore.py`），默认 `SqliteKeyStore`；如需 MySQL 等其他后端，实现 `KeyStore` 接口后在 `build_key_store` 中替换即可。
+
+> 多 worker 部署：SQLite 文件模式同机多 worker 可共享；跨机部署需改用 MySQL 等共享存储。
 
 ## 运行方式
 
