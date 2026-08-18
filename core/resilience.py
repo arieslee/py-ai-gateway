@@ -115,6 +115,19 @@ class CircuitBreaker:
                 if elapsed >= self.recovery_timeout:
                     # 超时期满，转换到 HALF_OPEN 状态尝试恢复
                     self._half_open()
+
+    def allow_request(self) -> bool:
+        """检查当前是否允许请求通过（断路器打开时返回 False）"""
+        self._check_state_transition()
+        return self.state != CircuitState.OPEN
+
+    def record_success(self) -> None:
+        """记录一次成功调用"""
+        self._on_success()
+
+    def record_failure(self) -> None:
+        """记录一次失败调用"""
+        self._on_failure()
     
     def _open(self) -> None:
         """打开断路器"""

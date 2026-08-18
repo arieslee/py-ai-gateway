@@ -60,38 +60,28 @@ class RoutingEngine:
     def route(
         self,
         context: TenantContext,
-        preferred_model: str | None = None
+        preferred_model: str | None = None,
+        default_model: str | None = None,
     ) -> RoutingDecision:
-        """根据租户上下文进行路由
-        
-        参数：
-            context: 租户上下文
-            preferred_model: 首选模型名称（可选）
-            
-        返回：
-            RoutingDecision: 路由决策对象
-        """
-        # 根据区域选择提供商
+        """根据租户上下文进行路由."""
         provider = self.REGION_PROVIDER_MAP.get(
             context.region,
-            self.REGION_PROVIDER_MAP["default"]
+            self.REGION_PROVIDER_MAP["default"],
         )
-        
-        # 确定模型
+
         if preferred_model:
-            # 如果指定了首选模型，使用它
             model = preferred_model
+        elif default_model:
+            model = default_model
         else:
-            # 否则使用提供商的默认推荐模型
             model = self.PROVIDER_MODELS.get(provider, "gpt-4o")
-        
-        # 获取备用提供商列表
+
         fallback_providers = self.FALLBACK_PROVIDERS.get(provider, [])
-        
+
         return RoutingDecision(
             provider=provider,
             model=model,
             priority=1,
-            fallback_providers=fallback_providers
+            fallback_providers=fallback_providers,
         )
 

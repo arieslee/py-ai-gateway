@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Iterator
 
 
 class BaseAdapter(ABC):
@@ -14,18 +14,98 @@ class BaseAdapter(ABC):
     所有 AI 提供商适配器的基类，定义通用的适配器接口。
     """
     
-    def __init__(self, api_key: str, base_url: str, timeout_seconds: float = 10.0):
+    def __init__(self, api_key: str, base_url: str, timeout_seconds: float = 10.0, proxy_url: str = ""):
         """初始化适配器
         
         参数：
             api_key: API 密钥
             base_url: API 基础 URL
             timeout_seconds: 请求超时时间（秒）
+            proxy_url: 出站请求使用的代理地址，留空表示直连
         """
         self.api_key = api_key
         self.base_url = base_url
         self.timeout_seconds = timeout_seconds
+        self.proxy_url = proxy_url
         self.provider_name = self.__class__.__name__
+
+    def _build_request_kwargs(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """构造发给 provider 的 httpx 请求参数（url/headers/body/proxy/timeout）。
+
+        invoke 与 invoke_stream 共用此方法，避免两处重复拼装与校验。
+        """
+        import httpx
+
+        if not self.base_url:
+            raise RuntimeError(f"{self.provider_name}: missing provider base_url")
+        if not self.api_key:
+            raise RuntimeError(
+                f"{self.provider_name}: missing api_key, set the provider API key "
+                f"(e.g. {self.provider_name.removesuffix('Adapter').upper()}_API_KEY) and restart the gateway"
+            )
+
+        url = self.base_url.rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        # 仅在配置了代理时才传入 proxy 参数，留空则保持直连行为不变。
+        request_kwargs: dict[str, Any] = {"url": url, "json": payload, "headers": headers, "timeout": self.timeout_seconds}
+        if self.proxy_url:
+            request_kwargs["proxy"] = self.proxy_url
+        return request_kwargs
+
+    def invoke(self, messages: list[dict[str, str]], **kwargs) -> dict[str, Any]:
+        """向对应 provider 发起请求并解析返回值。"""
+        import httpx
+
+        payload = self.format_request(messages, **kwargs)
+        request_kwargs = self._build_request_kwargs(payload)
+
+        response = httpx.post(**request_kwargs)
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = response.text
+            raise RuntimeError(f"{self.provider_name} request failed ({response.status_code}): {detail}") from exc
+
+        return self.parse_response(response.json())
+
+    def invoke_stream(self, messages: list[dict[str, str]], **kwargs) -> Iterator[dict[str, Any]]:
+        """以流式方式向 provider 发起请求，按 OpenAI 兼容 SSE 协议逐帧 yield chunk dict。
+
+        与 invoke 共用 _build_request_kwargs；payload 强制 stream=True 并请求末尾 usage 帧。
+        HTTP 错误在首 chunk 前即抛出，便于上层在提交给客户端前做 fallback 切换。
+        """
+        import httpx
+
+        payload = self.format_request(messages, **kwargs)
+        payload["stream"] = True
+        # 请求 provider 在流末尾返回 usage 帧，供网关记录真实 token 用量。
+        payload.setdefault("stream_options", {"include_usage": True})
+        request_kwargs = self._build_request_kwargs(payload)
+
+        # httpx.stream 进入上下文时才真正发送请求；raise_for_status 在首字节前校验状态码，
+        # 4xx/5xx 在此抛出，正好落在 fallback 的“首 chunk 前”窗口内。
+        with httpx.stream("POST", **request_kwargs) as response:
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                detail = response.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"{self.provider_name} request failed ({response.status_code}): {detail}") from exc
+
+            for line in response.iter_lines():
+                if not line or line.startswith(":"):
+                    # 空行（帧分隔）或 SSE 注释（如 provider 的 keep-alive 心跳），跳过。
+                    continue
+                if line.startswith("data:"):
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    import json
+
+                    yield json.loads(data)
     
     @abstractmethod
     def format_request(self, messages: list[dict[str, str]], **kwargs) -> dict[str, Any]:
@@ -65,6 +145,7 @@ class OpenAIAdapter(BaseAdapter):
         "gpt-4o",
         "gpt-4-turbo",
         "gpt-3.5-turbo",
+        "gpt-5.5",
     ]
     
     def format_request(self, messages: list[dict[str, str]], **kwargs) -> dict[str, Any]:
@@ -126,11 +207,15 @@ class QwenAdapter(BaseAdapter):
         }
     
     def parse_response(self, response: dict[str, Any]) -> dict[str, Any]:
-        """解析通义千问响应"""
+        """解析通义千问响应（兼容 OpenAI-compatible 与原生 DashScope 两种格式）"""
+        text = (
+            response.get("choices", [{}])[0].get("message", {}).get("content", "")
+            or response.get("output", {}).get("text", "")
+        )
         return {
             "provider": "qwen",
             "model": response.get("model"),
-            "text": response.get("output", {}).get("text", ""),
+            "text": text,
             "tokens": {
                 "prompt": response.get("usage", {}).get("prompt_tokens", 0),
                 "completion": response.get("usage", {}).get("completion_tokens", 0),
@@ -149,6 +234,7 @@ class DeepSeekAdapter(BaseAdapter):
     SUPPORTED_MODELS = [
         "deepseek-chat",
         "deepseek-coder",
+        "deepseek-v4-flash",
     ]
     
     def format_request(self, messages: list[dict[str, str]], **kwargs) -> dict[str, Any]:
@@ -231,6 +317,7 @@ class AdapterRegistry:
         "gpt-4o": OpenAIAdapter,
         "gpt-4-turbo": OpenAIAdapter,
         "gpt-3.5-turbo": OpenAIAdapter,
+        "gpt-5.5": OpenAIAdapter,
         
         # 阿里云通义千问模型
         "qwen-max": QwenAdapter,
@@ -241,6 +328,7 @@ class AdapterRegistry:
         # DeepSeek 模型
         "deepseek-chat": DeepSeekAdapter,
         "deepseek-coder": DeepSeekAdapter,
+        "deepseek-v4-flash": DeepSeekAdapter,
         
         # 抖音豆包模型
         "doubao-pro-32k": DoubaoAdapter,

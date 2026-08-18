@@ -28,7 +28,7 @@ class GatewayService:
         self.retry_policy = RetryPolicy(max_retries=self.config.default_retry_count, backoff_seconds=0.0)
         self.fallback_manager = FallbackManager(retry_policy=self.retry_policy)
         self.circuit_breakers: dict[str, CircuitBreaker] = {}
-        self.metrics = RequestMetricRecorder()
+        self.metrics = RequestMetricRecorder(log_path="logs/metrics.jsonl")
 
     def authenticate(self, api_key: str, tenant_map: dict[str, dict[str, str]] | None = None):
         from core.security import TenantAuth
@@ -38,7 +38,7 @@ class GatewayService:
         return auth.authenticate(api_key)
 
     def route(self, context: TenantContext, preferred_model: str | None = None):
-        return self.routing.route(context, preferred_model)
+        return self.routing.route(context, preferred_model, default_model=self.config.default_model)
 
     def validate_and_enforce_prompt(self, message: str, *, model: str, response_format: dict[str, str] | None = None) -> str:
         force_json = bool(response_format) or model in {"gpt-4o", "qwen-max", "deepseek-chat"}
