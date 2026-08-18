@@ -1,8 +1,4 @@
-"""核心模块
-
-包含网关的核心组件，如适配器、备用、防护等。
-"""
-# 导出公开接口
+"""核心模块：适配器、备用、防护、限流、路由、鉴权等网关组件。"""
 from core.adapters import (
     AdapterRegistry,
     BaseAdapter,
@@ -20,30 +16,21 @@ from core.routing import RoutingDecision, RoutingEngine
 from core.security import TenantAuth, TenantContext
 
 __all__ = [
-    # Security
     "TenantAuth",
     "TenantContext",
-    # Rate Limiting
     "TokenBucket",
-    # Routing
     "RoutingEngine",
     "RoutingDecision",
-    # Adapters
     "BaseAdapter",
     "OpenAIAdapter",
     "QwenAdapter",
     "DeepSeekAdapter",
     "DoubaoAdapter",
     "AdapterRegistry",
-    # Resilience
     "CircuitBreaker",
     "CircuitState",
-    # Fallback & Retry
     "FallbackManager",
     "RetryPolicy",
-    # Metrics
     "TokenUsageTracker",
-    # Guardrails
     "PromptGuard",
 ]
-

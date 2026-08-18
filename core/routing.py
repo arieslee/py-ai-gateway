@@ -1,7 +1,4 @@
-"""路由模块
-
-根据租户上下文和偏好选择合适的 AI 模型和提供商。
-"""
+"""路由：按租户区域选择提供商，支持模型偏好与备用链。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,16 +8,6 @@ from core.security import TenantContext
 
 @dataclass
 class RoutingDecision:
-    """路由决策
-    
-    包含路由决策的结果，指定要使用的提供商、模型和优先级。
-    
-    属性：
-        provider: AI 提供商名称（如 'openai', 'qwen'）
-        model: 推荐的模型名称
-        priority: 优先级（1 为高优先级）
-        fallback_providers: 备用提供商列表
-    """
     provider: str
     model: str
     priority: int
@@ -28,42 +15,34 @@ class RoutingDecision:
 
 
 class RoutingEngine:
-    """路由引擎
-    
-    基于租户区域和其他条件选择合适的 AI 提供商和模型。
-    实现了区域感知的路由策略。
-    """
-    
-    # 区域到提供商的映射
+    """区域感知路由：cn -> qwen，us -> openai，并附带备用提供商链。"""
+
     REGION_PROVIDER_MAP = {
-        "cn": "qwen",  # 中国区域使用阿里云通义千问
-        "us": "openai",  # 美国区域使用 OpenAI
-        "default": "openai",  # 默认使用 OpenAI
+        "cn": "qwen",
+        "us": "openai",
+        "default": "openai",
     }
-    
-    # 提供商的推荐模型
+
     PROVIDER_MODELS = {
         "openai": "gpt-4o",
         "qwen": "qwen-max",
         "deepseek": "deepseek-chat",
         "doubao": "doubao-pro-32k",
     }
-    
-    # 备用提供商顺序
+
     FALLBACK_PROVIDERS = {
         "openai": ["deepseek", "qwen"],
         "qwen": ["openai", "deepseek"],
         "deepseek": ["qwen", "openai"],
         "doubao": ["qwen", "openai"],
     }
-    
+
     def route(
         self,
         context: TenantContext,
         preferred_model: str | None = None,
         default_model: str | None = None,
     ) -> RoutingDecision:
-        """根据租户上下文进行路由."""
         provider = self.REGION_PROVIDER_MAP.get(
             context.region,
             self.REGION_PROVIDER_MAP["default"],
@@ -84,4 +63,3 @@ class RoutingEngine:
             priority=1,
             fallback_providers=fallback_providers,
         )
-

@@ -1,4 +1,4 @@
-"""请求监控和指标记录模块."""
+"""请求监控与指标记录。"""
 from __future__ import annotations
 
 import json

@@ -47,6 +47,11 @@ class ChatCompletionRequest(BaseModel):
     response_format: dict[str, str] | None = None
 
 
+class CreateApiKeyRequest(BaseModel):
+    tenant_id: str = Field(..., min_length=1, description="新密钥绑定的租户 ID")
+    region: str = Field(..., min_length=1, description="新密钥绑定的区域，影响路由（如 cn/us）")
+
+
 async def require_tenant_context(x_api_key: str = Header(..., alias="X-API-Key")) -> TenantContext:
     try:
         context = service.authenticate(x_api_key, config.default_tenants)
@@ -67,6 +72,24 @@ async def health() -> dict[str, str]:
 @app.get("/v1/models")
 async def list_models() -> dict[str, list[str]]:
     return {"data": service.registry.list_models()}
+
+
+@app.post("/v1/api-keys")
+async def create_api_key(
+    payload: CreateApiKeyRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, str]:
+    """自动生成并登记一个新的 X-API-Key。
+
+    设置了 GATEWAY_ADMIN_KEY 时，请求必须携带匹配的 X-Admin-Key 头；
+    未设置时允许匿名签发（便于本地开发）。
+    """
+    admin_key = os.getenv("GATEWAY_ADMIN_KEY", "").strip()
+    if admin_key and x_admin_key != admin_key:
+        raise HTTPException(status_code=403, detail="Invalid admin key")
+
+    api_key = service.issue_api_key(tenant_id=payload.tenant_id, region=payload.region)
+    return {"api_key": api_key, "tenant_id": payload.tenant_id, "region": payload.region}
 
 
 @app.post("/v1/chat/completions")
@@ -103,7 +126,7 @@ async def chat_completions(
     fallback_trace: list[dict[str, object]] = []
 
     def _provider_call(provider: str, model: str, *, is_primary: bool) -> dict[str, object]:
-        """构造对单个提供商的调用；每个提供商各自走熔断器，失败即抛异常交给 fallback 链。"""
+        """调用单个提供商；每个提供商各自走熔断器，失败抛异常交给 fallback 链。"""
         adapter = service.registry.get(model)
         if adapter is None:
             fallback_trace.append({"provider": provider, "model": model, "status": "skipped", "reason": "adapter not found"})
@@ -194,7 +217,7 @@ def _build_provider_chain(decision, provider_key: str) -> list[tuple[str, str]]:
 def _stream_chat_completions(payload, context, decision, provider_chain, enforced):
     """流式分支：返回 StreamingResponse，按 OpenAI 兼容 SSE 透传 provider chunk。
 
-    fallback 只在首 chunk 到达之前生效；提交后中途失败转为 error 帧结束，不再切换。
+    fallback 只在首 chunk 到达前生效；提交后中途失败转为 error 帧结束，不再切换。
     """
     fallback_trace: list[dict[str, object]] = []
     stream_state: dict[str, object] = {}
@@ -221,7 +244,7 @@ def _stream_chat_completions(payload, context, decision, provider_chain, enforce
                 system_prompt="You are a production-grade AI gateway assistant." if is_primary else "Fallback due to primary provider failure.",
             )
             # 首 chunk 拿到才算成功；熔断器在首 chunk 后由 stream_with_fallback 提交时记录。
-            # 但 opener 本身不在此处 record_success——交给生成器在提交后统一处理。
+            # opener 本身不在此处 record_success——交给生成器在提交后统一处理。
             return it
 
         return _opener
@@ -231,14 +254,12 @@ def _stream_chat_completions(payload, context, decision, provider_chain, enforce
         for i, (p, m) in enumerate(provider_chain)
     ]
 
-    # 熔断器成功/失败记录需与提交时机对齐：用一个包装层在首 chunk 提交后 record_success。
-    # 为保持简单，这里在 opener 返回迭代器后，由 stream_with_fallback 决定提交与否；
-    # 提交即成功，故在此处对“拿到首 chunk 的 provider”补记 record_success。
-    # （熔断打开/adapter 缺失等首 chunk 前失败已在 _opener 内抛出，不会被误记成功。）
+    # 熔断器成功/失败记录需与提交时机对齐：拿到首 chunk 的 provider 视为提交成功，
+    # 在生成器结束后补记 record_success（首 chunk 前的失败已在 _opener 内抛出，不会被误记）。
     chunk_gen = stream_with_fallback(openers, fallback_trace, stream_state)
 
     def _record_breaker_after_commit():
-        """在生成器提交首个 provider 后，补记其熔断器成功。"""
+        """生成器提交首个 provider 后，补记其熔断器成功。"""
         resolved = stream_state.get("resolved_provider")
         if resolved:
             br = service.circuit_breakers.get(resolved)

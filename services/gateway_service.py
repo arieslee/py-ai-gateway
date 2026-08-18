@@ -37,6 +37,13 @@ class GatewayService:
         auth = TenantAuth(tenant_map)
         return auth.authenticate(api_key)
 
+    def issue_api_key(self, tenant_id: str, region: str) -> str:
+        """签发新的 X-API-Key 并登记到默认租户映射，使其立即可用于鉴权。"""
+        from core.security import ApiKeyGenerator
+
+        generator = ApiKeyGenerator(self.config.default_tenants)
+        return generator.generate(tenant_id=tenant_id, region=region)
+
     def route(self, context: TenantContext, preferred_model: str | None = None):
         return self.routing.route(context, preferred_model, default_model=self.config.default_model)
 

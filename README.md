@@ -155,40 +155,168 @@ pytest tests/test_gateway.py -v
 pytest --cov=. tests/
 ```
 
-## API 使用示例
+## API 接口文档
 
-### 健康检查
+网关对外暴露以下 HTTP 接口。除 `健康检查`、`模型列表`、`签发密钥` 外，业务接口均需在请求头携带 `X-API-Key` 进行鉴权（注意：使用 `X-API-Key`，而非 `Authorization: Bearer`）。每次鉴权请求会消耗一个令牌桶限流配额，超限返回 `429`。
+
+### 1. 健康检查
+
+- **方法**：`GET`
+- **路径**：`/health`
+- **请求头 / 参数**：无
 
 ```bash
 curl http://localhost:8000/health
 ```
 
-### 发送聊天请求
+返回示例：
+
+```json
+{"status": "ok"}
+```
+
+### 2. 模型列表
+
+- **方法**：`GET`
+- **路径**：`/v1/models`
+- **请求头 / 参数**：无
+
+```bash
+curl http://localhost:8000/v1/models
+```
+
+返回示例：
+
+```json
+{"data": ["gpt-4", "gpt-4o", "gpt-4-turbo", "gpt-3.5-turbo", "gpt-5.5", "qwen-max", "qwen-plus", "qwen-turbo", "qwen-long", "deepseek-chat", "deepseek-coder", "deepseek-v4-flash", "doubao-pro-32k", "doubao-lite-4k"]}
+```
+
+### 3. 签发 API 密钥
+
+- **方法**：`POST`
+- **路径**：`/v1/api-keys`
+- **请求头**：
+
+| 头部 | 必填 | 说明 |
+|------|------|------|
+| `X-Admin-Key` | 否 | 仅当设置了环境变量 `GATEWAY_ADMIN_KEY` 时必填，且必须与之匹配；未设置时允许匿名签发 |
+
+- **请求体（JSON）**：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `tenant_id` | string | 是 | 新密钥绑定的租户 ID |
+| `region` | string | 是 | 新密钥绑定的区域，影响路由（如 `cn` / `us`） |
+
+```bash
+curl -X POST http://localhost:8000/v1/api-keys \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id": "tenant-a", "region": "cn"}'
+```
+
+返回示例：
+
+```json
+{"api_key": "gw_<random>", "tenant_id": "tenant-a", "region": "cn"}
+```
+
+### 4. 聊天补全
+
+- **方法**：`POST`
+- **路径**：`/v1/chat/completions`
+- **请求头**：
+
+| 头部 | 必填 | 说明 |
+|------|------|------|
+| `X-API-Key` | 是 | 租户 API 密钥（可用内置的 `demo-key` / `global-key`，或通过「签发 API 密钥」接口生成） |
+
+- **请求体（JSON）**：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `messages` | array | 是 | 聊天消息列表，至少 1 条；每条为 `{"role": "user", "content": "..."}` |
+| `model` | string | 否 | 模型名称，省略时按租户区域路由默认模型（cn→`qwen-max`，us→`gpt-4o`） |
+| `stream` | boolean | 否 | 是否流式返回，默认 `false` |
+| `response_format` | object | 否 | 设为 `{"type": "json_object"}` 时强制 JSON 模式输出 |
+
+> 模型支持按前缀匹配：以 `gpt`、`qwen`、`deepseek`、`doubao` 开头的模型名均可接受，详见「模型列表」。请求会先尝试主提供商，失败时按区域备用链自动切换（`fallback_trace` 字段记录每个提供商的尝试结果）。
+
+#### 非流式请求
 
 ```bash
 curl -X POST http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer demo-key" \
+  -H "X-API-Key: demo-key" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gpt-4",
-    "messages": [{"role": "user", "content": "Hello"}],
-    "temperature": 0.7
+    "messages": [{"role": "user", "content": "Hello"}]
   }'
 ```
 
-### 指定租户和区域
+返回示例（关键字段）：
+
+```json
+{
+  "provider": "openai",
+  "region": "cn",
+  "model": "gpt-4",
+  "stream": false,
+  "guardrail_prompt": "...",
+  "usage": {"prompt_tokens": 120, "completion_tokens": 80, "total_tokens": 200},
+  "fallback_trace": [{"provider": "openai", "model": "gpt-4", "status": "success"}],
+  "response": {"provider": "openai", "model": "gpt-4o", "text": "...", "tokens": {...}}
+}
+```
+
+若所有提供商均失败，返回 `502`，`detail` 中带 `fallback_trace`：
+
+```json
+{
+  "detail": {
+    "error": "Model request failed: ...",
+    "fallback_trace": [{"provider": "openai", "model": "gpt-4", "status": "failed", "reason": "..."}]
+  }
+}
+```
+
+#### 流式请求
 
 ```bash
 curl -X POST http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer demo-key" \
-  -H "X-Tenant-Region: cn" \
+  -H "X-API-Key: demo-key" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "qwen-plus",
     "messages": [{"role": "user", "content": "你好"}],
-    "temperature": 0.7
+    "stream": true
   }'
 ```
+
+返回 `text/event-stream`，数据帧原样透传 provider 的 `chat.completion.chunk`，末尾发 `data: [DONE]`；网关元数据（命中 provider、fallback 轨迹）以 SSE 注释行 `: gateway {...}` 携带，标准 SSE 客户端会忽略。流式 fallback 仅在首个 chunk 到达前生效，提交后中途失败转为 error 帧结束。
+
+#### 指定区域路由
+
+租户区域由 `X-API-Key` 绑定的区域决定（`demo-key`→cn，`global-key`→us），无需在请求中显式传入。若要更换区域，用对应区域的密钥或签发新密钥：
+
+```bash
+curl -X POST http://localhost:8000/v1/chat/completions \
+  -H "X-API-Key: global-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Hello"}],
+    "response_format": {"type": "json_object"}
+  }'
+```
+
+### 错误码
+
+| 状态码 | 含义 |
+|--------|------|
+| `400` | 请求的模型不受支持 |
+| `401` | `X-API-Key` 无效 |
+| `403` | 签发密钥时 `X-Admin-Key` 不匹配 |
+| `429` | 令牌桶限流，请降低请求频率 |
+| `502` | 所有提供商均失败 |
 
 ## Architecture overview
 

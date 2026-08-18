@@ -13,9 +13,10 @@ from core.guardrails import PromptGuard
 from core.metrics import TokenUsageTracker
 from core.rate_limiter import TokenBucket
 from core.routing import RoutingEngine
-from core.security import TenantAuth, TenantContext
+from core.security import ApiKeyGenerator, TenantAuth, TenantContext
 from monitoring import RequestMetricRecorder
 from providers.registry import ProviderRegistry
+from services.gateway_service import GatewayService
 
 
 # ===== 身份验证测试 Fixture =====
@@ -44,6 +45,119 @@ def test_api_key_auth_rejects_unknown_key(tenant_auth):
     """测试：身份验证器拒绝未知的 API 密钥"""
     with pytest.raises(ValueError):
         tenant_auth.authenticate("unknown")
+
+
+# ===== X-API-Key 自动签发测试 =====
+def test_api_key_generator_produces_unique_prefixed_keys():
+    """测试：签发器产出带前缀、足够随机的密钥，且两次签发互不相同"""
+    tenant_map: dict[str, dict[str, str]] = {}
+    generator = ApiKeyGenerator(tenant_map)
+
+    key1 = generator.generate(tenant_id="tenant-a", region="cn")
+    key2 = generator.generate(tenant_id="tenant-a", region="cn")
+
+    assert key1.startswith("gw_")
+    assert key2.startswith("gw_")
+    # 随机性：两次签发结果不应相同
+    assert key1 != key2
+    # 登记到租户映射
+    assert tenant_map[key1] == {"tenant_id": "tenant-a", "region": "cn"}
+    assert tenant_map[key2] == {"tenant_id": "tenant-a", "region": "cn"}
+
+
+def test_api_key_generator_register_false_skips_tenant_map():
+    """测试：register=False 时只返回密钥，不写入租户映射"""
+    tenant_map: dict[str, dict[str, str]] = {}
+    generator = ApiKeyGenerator(tenant_map)
+
+    key = generator.generate(tenant_id="tenant-a", region="us", register=False)
+
+    assert key not in tenant_map
+    assert tenant_map == {}
+
+
+def test_generated_key_is_immediately_authenticatable():
+    """测试：签发的密钥立即可用于 TenantAuth 鉴权，并携带正确的租户上下文"""
+    tenant_map: dict[str, dict[str, str]] = {
+        "demo-key": {"tenant_id": "tenant-a", "region": "cn"},
+    }
+    generator = ApiKeyGenerator(tenant_map)
+    auth = TenantAuth(tenant_map)
+
+    new_key = generator.generate(tenant_id="tenant-c", region="us")
+
+    context = auth.authenticate(new_key)
+    assert context.tenant_id == "tenant-c"
+    assert context.region == "us"
+
+
+def test_create_api_key_endpoint_issues_working_key(monkeypatch):
+    """测试：POST /v1/api-keys 签发的密钥可立即通过 X-API-Key 鉴权调用聊天接口。"""
+    import gateway_app
+    from fastapi.testclient import TestClient
+
+    # 未设置 GATEWAY_ADMIN_KEY，允许匿名签发。
+    monkeypatch.delenv("GATEWAY_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    config = AppConfig.from_env()
+    gateway_app.config = config
+    gateway_app.service = GatewayService(config)
+    gateway_app.service.registry = ProviderRegistry(config)
+
+    client = TestClient(gateway_app.app)
+    resp = client.post(
+        "/v1/api-keys",
+        json={"tenant_id": "tenant-c", "region": "us"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    api_key = body["api_key"]
+    assert api_key.startswith("gw_")
+    assert body["tenant_id"] == "tenant-c"
+    assert body["region"] == "us"
+
+    # 新密钥应能通过鉴权进入聊天链路（不关心 provider 是否真实可用，401 之外即代表鉴权通过）。
+    chat_resp = client.post(
+        "/v1/chat/completions",
+        headers={"X-API-Key": api_key},
+        json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert chat_resp.status_code != 401
+
+
+def test_create_api_key_endpoint_requires_admin_key_when_configured(monkeypatch):
+    """测试：设置 GATEWAY_ADMIN_KEY 后，无 X-Admin-Key 或不匹配均被 403 拒绝。"""
+    import gateway_app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("GATEWAY_ADMIN_KEY", "secret-admin")
+    config = AppConfig.from_env()
+    gateway_app.config = config
+    gateway_app.service = GatewayService(config)
+    gateway_app.service.registry = ProviderRegistry(config)
+
+    client = TestClient(gateway_app.app)
+
+    # 缺少 X-Admin-Key
+    no_header = client.post("/v1/api-keys", json={"tenant_id": "t", "region": "us"})
+    assert no_header.status_code == 403
+
+    # 错误的 X-Admin-Key
+    wrong = client.post(
+        "/v1/api-keys",
+        headers={"X-Admin-Key": "wrong"},
+        json={"tenant_id": "t", "region": "us"},
+    )
+    assert wrong.status_code == 403
+
+    # 正确的 X-Admin-Key
+    ok = client.post(
+        "/v1/api-keys",
+        headers={"X-Admin-Key": "secret-admin"},
+        json={"tenant_id": "t", "region": "us"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["api_key"].startswith("gw_")
 
 
 # ===== 令牌桶限流测试 =====
